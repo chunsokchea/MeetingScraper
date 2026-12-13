@@ -1,0 +1,186 @@
+﻿@page "/meetings"
+@using MeetingDashboard.Models
+@using MeetingDashboard.Services
+@rendermode InteractiveServer
+@implements IAsyncDisposable
+@inject DashboardMeetingReader MeetingReader
+@inject MeetingSyncNotifier MeetingNotifier
+
+<PageTitle>Meeting Calendar Dashboard</PageTitle>
+
+<h3>Meeting Calendar Dashboard</h3>
+
+<div style="margin-bottom: 1rem; display: flex; gap: 0.75rem; align-items: center;">
+    <label>
+        <input type="checkbox" @bind="_includeCancelled" @bind:after="RefreshNowAsync" />
+        Show cancelled
+    </label>
+    <button type="button" @onclick="RefreshNowAsync" disabled="@_isLoading">
+        @(_isLoading ? "Refreshing..." : "Refresh Now")
+    </button>
+    @if (_lastSyncedUtc is not null)
+    {
+        <span>Last synced: @_lastSyncedUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss")</span>
+    }
+</div>
+
+@if (!string.IsNullOrWhiteSpace(_error))
+{
+    <div style="color: #b91c1c; margin-bottom: 1rem;">@_error</div>
+}
+
+@if (_meetings is null)
+{
+    <p>Loading meetings...</p>
+}
+else if (_meetings.Count == 0)
+{
+    <p>No meetings found in the selected window.</p>
+}
+else
+{
+    <table class="table">
+        <thead>
+            <tr>
+                <th>Subject</th>
+                <th>Organizer</th>
+                <th>Start (Local)</th>
+                <th>End (Local)</th>
+                <th>Location</th>
+                <th>Status</th>
+            </tr>
+        </thead>
+        <tbody>
+            @foreach (var m in _meetings)
+            {
+                <tr>
+                    <td>@m.Subject</td>
+                    <td>@m.OrganizerDisplay</td>
+                    <td>@m.StartLocal.ToString("yyyy-MM-dd HH:mm")</td>
+                    <td>@m.EndLocal.ToString("yyyy-MM-dd HH:mm")</td>
+                    <td>@(m.Location ?? "-")</td>
+                    <td>@(m.IsCancelled ? "Cancelled" : "Active")</td>
+                </tr>
+            }
+        </tbody>
+    </table>
+}
+
+@code {
+    private readonly SemaphoreSlim _refreshLock = new(1, 1);
+    private CancellationTokenSource? _disposeCts;
+    private Task? _pollTask;
+
+    private List<DashboardMeetingItem>? _meetings;
+    private DateTime? _lastSyncedUtc;
+    private bool _includeCancelled = true;
+    private bool _isLoading;
+    private string? _error;
+
+    protected override async Task OnInitializedAsync()
+    {
+        _disposeCts = new CancellationTokenSource();
+        MeetingNotifier.OnMeetingsChanged += HandleExternalChangeAsync;
+
+        await ReloadDataAsync(_disposeCts.Token);
+
+        // Poll lightweight MAX(LastSyncedUtc) every 15s to catch direct DB edits too
+        _pollTask = PollForDatabaseChangesAsync(_disposeCts.Token);
+    }
+
+    private async Task HandleExternalChangeAsync()
+    {
+        if (_disposeCts is null || _disposeCts.IsCancellationRequested)
+        {
+            return;
+        }
+
+        await InvokeAsync(() => ReloadDataAsync(_disposeCts.Token));
+    }
+
+    private async Task PollForDatabaseChangesAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                DateTime? latestSync = await MeetingReader.GetLatestSyncStampAsync(ct);
+                if (latestSync is not null && latestSync != _lastSyncedUtc)
+                {
+                    await InvokeAsync(() => ReloadDataAsync(ct));
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Component disposed
+        }
+    }
+
+    private async Task RefreshNowAsync()
+    {
+        if (_disposeCts is null || _disposeCts.IsCancellationRequested)
+        {
+            return;
+        }
+
+        await ReloadDataAsync(_disposeCts.Token);
+    }
+
+    private async Task ReloadDataAsync(CancellationToken ct)
+    {
+        await _refreshLock.WaitAsync(ct);
+        try
+        {
+            _isLoading = true;
+            _error = null;
+            StateHasChanged();
+
+            DateTime nowUtc = DateTime.UtcNow;
+            DateTime? latestSync = await MeetingReader.GetLatestSyncStampAsync(ct);
+            List<DashboardMeetingItem> rows = await MeetingReader.GetMeetingsAsync(
+                startUtc: nowUtc.AddDays(-7),
+                endUtc: nowUtc.AddDays(30),
+                includeCancelled: _includeCancelled,
+                cancellationToken: ct);
+
+            _meetings = rows;
+            _lastSyncedUtc = latestSync;
+        }
+        catch (OperationCanceledException)
+        {
+            // Ignore cancellation during teardown
+        }
+        catch (Exception ex)
+        {
+            _error = $"Failed to refresh meetings: {ex.Message}";
+        }
+        finally
+        {
+            _isLoading = false;
+            _refreshLock.Release();
+            if (_disposeCts is { IsCancellationRequested: false })
+            {
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        MeetingNotifier.OnMeetingsChanged -= HandleExternalChangeAsync;
+
+        if (_disposeCts is not null)
+        {
+            await _disposeCts.CancelAsync();
+            if (_pollTask is not null)
+            {
+                await Task.WhenAny(_pollTask, Task.Delay(500));
+            }
+            _disposeCts.Dispose();
+        }
+
+        _refreshLock.Dispose();
+    }
+}

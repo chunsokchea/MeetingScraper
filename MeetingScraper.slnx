@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="MeetingDashboard/MeetingDashboard.csproj" />
+  <Project Path="MeetingScraper/MeetingScraper.csproj" />
+</Solution>
